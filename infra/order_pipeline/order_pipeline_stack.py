@@ -1,8 +1,10 @@
 from aws_cdk import (
+    CfnOutput,
     Duration,
     RemovalPolicy,
     Stack,
     aws_dynamodb as dynamodb,
+    aws_iam as iam,
     aws_lambda as _lambda,
     aws_lambda_event_sources as event_sources,
     aws_logs as logs,
@@ -188,4 +190,33 @@ class OrderPipelineStack(Stack):
                     ),
                 ],
             )
+        )
+
+        # ------------------------------------------------------------------
+        # Read-only IAM user for external assessment/review access. No
+        # console password or access keys are provisioned here -- minting a
+        # credential in source (even encrypted) means it ends up in the CFN
+        # template/state; set one out-of-band via `aws iam
+        # create-login-profile` (console) or `aws iam create-access-key`
+        # (programmatic) once, after this deploys.
+        # ------------------------------------------------------------------
+        iam.User(
+            self,
+            "AssessmentReviewer",
+            user_name="assessment-reviewer",
+            managed_policies=[
+                iam.ManagedPolicy.from_aws_managed_policy_name("ReadOnlyAccess"),
+            ],
+        )
+
+        CfnOutput(
+            self,
+            "AssessmentReviewerConsoleSignInUrl",
+            value=f"https://{Stack.of(self).account}.signin.aws.amazon.com/console",
+            description=(
+                "Console sign-in URL for assessment-reviewer. Set a console "
+                "password via IAM (Security credentials tab, or `aws iam "
+                "create-login-profile --user-name assessment-reviewer`) "
+                "before this is usable."
+            ),
         )
