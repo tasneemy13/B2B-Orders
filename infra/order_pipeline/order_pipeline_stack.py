@@ -10,7 +10,7 @@ from aws_cdk import (
 )
 from constructs import Construct
 
-RULE_VERSION = "1.0.0"
+RULE_VERSION = "2.0.0"
 
 
 class OrderPipelineStack(Stack):

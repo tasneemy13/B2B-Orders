@@ -4,11 +4,19 @@ gzipped dataset files, without ever decompressing to disk.
 
 Each order is enriched with the retailer/area risk signals the decision
 engine expects (retailer_reliability_score, retailer_is_serial_canceller,
-area_base_refusal_rate, area_traffic_congestion_index) by joining against
-retailers.jsonl.gz and delivery_areas.jsonl.gz in memory. The hidden
-ground-truth fields (order_completed, failure_type) are deliberately left
-out of the DynamoDB item -- the decision engine should never see them, and
-scripts/measure_accuracy.py re-joins them from the dataset file instead.
+area_base_refusal_rate, area_traffic_congestion_index, device_retailer_count,
+is_new_retailer) by joining against retailers.jsonl.gz and
+delivery_areas.jsonl.gz in memory. device_retailer_count is the number of
+distinct retailer_ids sharing this order's device_id -- the ghost-account
+ring size -- computed once from retailers.jsonl before any orders are read.
+The hidden ground-truth fields (order_completed, failure_type) are
+deliberately left out of the DynamoDB item -- the decision engine should
+never see them, and scripts/measure_accuracy.py re-joins them from the
+dataset file instead.
+
+--limit takes a seeded reservoir sample (Algorithm R) over the order
+stream, not just the first N rows, so it isn't biased toward whatever
+period sorts first in orders.jsonl.
 
 Writes go through DynamoDB's batch_write_item (25 items per request, with
 retry of any UnprocessedItems).
@@ -16,7 +24,9 @@ retry of any UnprocessedItems).
 import argparse
 import gzip
 import json
+import random
 import time
+from collections import defaultdict
 from decimal import Decimal
 from pathlib import Path
 
@@ -44,14 +54,25 @@ def _to_dynamo_number(value):
 
 
 def _load_retailer_index():
-    index = {}
+    """Also computes device_retailer_count: how many distinct retailer_ids
+    share each device_id (the ghost-account ring size), joined onto each
+    retailer by its own device_id."""
+    retailers = []
     with _open_gz("retailers.jsonl.gz") as f:
         for line in f:
-            retailer = json.loads(line)
-            index[retailer["retailer_id"]] = {
-                "reliability_score": retailer["reliability_score"],
-                "is_serial_canceller": retailer["is_serial_canceller"],
-            }
+            retailers.append(json.loads(line))
+
+    device_retailer_ids = defaultdict(set)
+    for retailer in retailers:
+        device_retailer_ids[retailer["device_id"]].add(retailer["retailer_id"])
+
+    index = {}
+    for retailer in retailers:
+        index[retailer["retailer_id"]] = {
+            "reliability_score": retailer["reliability_score"],
+            "is_serial_canceller": retailer["is_serial_canceller"],
+            "device_retailer_count": len(device_retailer_ids[retailer["device_id"]]),
+        }
     return index
 
 
@@ -87,16 +108,33 @@ def _build_order_item(order, retailer_index, area_index):
         "retailer_is_serial_canceller": retailer.get("is_serial_canceller", False),
         "area_base_refusal_rate": area.get("base_refusal_rate", 0.05),
         "area_traffic_congestion_index": area.get("traffic_congestion_index", 0.0),
+        "device_retailer_count": retailer.get("device_retailer_count", 1),
+        "is_new_retailer": order.get("is_new_retailer", False),
     }
     return _to_dynamo_number(item)
 
 
-def _iter_orders(limit):
+def _iter_orders(limit, seed):
+    if limit is None:
+        with _open_gz("orders.jsonl.gz") as f:
+            for line in f:
+                yield json.loads(line)
+        return
+
+    # Reservoir sampling (Algorithm R): a uniform random sample of `limit`
+    # orders in one streaming pass, seeded for reproducibility.
+    rng = random.Random(seed)
+    reservoir = []
     with _open_gz("orders.jsonl.gz") as f:
         for i, line in enumerate(f):
-            if limit is not None and i >= limit:
-                break
-            yield json.loads(line)
+            if i < limit:
+                reservoir.append(line)
+            else:
+                j = rng.randint(0, i)
+                if j < limit:
+                    reservoir[j] = line
+    for line in reservoir:
+        yield json.loads(line)
 
 
 def _batch_write(client, items):
@@ -120,7 +158,13 @@ def main():
         "--limit",
         type=int,
         default=None,
-        help="Only load the first N orders (in file order).",
+        help="Load a seeded random sample of N orders instead of all of them.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Seed for the --limit reservoir sample (default: 42).",
     )
     parser.add_argument("--region", default="eu-north-1")
     args = parser.parse_args()
@@ -139,7 +183,7 @@ def main():
     batch = []
     start = time.time()
 
-    for order in _iter_orders(args.limit):
+    for order in _iter_orders(args.limit, args.seed):
         item = _build_order_item(order, retailer_index, area_index)
         batch.append({k: serializer.serialize(v) for k, v in item.items()})
 

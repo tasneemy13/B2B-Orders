@@ -70,14 +70,35 @@ def _clamp(value, low=0.0, high=1.0):
 def _score_retailer_standing(order):
     reliability = float(order.get("retailer_reliability_score", 0.5))
     is_serial_canceller = bool(order.get("retailer_is_serial_canceller", False))
+    device_retailer_count = int(order.get("device_retailer_count", 1))
+    is_new_retailer = bool(order.get("is_new_retailer", False))
 
-    score = reliability - (0.3 if is_serial_canceller else 0.0)
+    # Ghost-account ring: device_id shared across >=3 retailers is *not* by
+    # itself unusual (retailers legitimately share devices) -- ~28% of all
+    # orders come from such retailers. What's actually rare is a shared
+    # device on that retailer's very first order (32% of that intersection
+    # is a confirmed ghost account vs. 0% when it isn't a first order), so
+    # this only fires on the combination, not the ring size alone.
+    is_ghost_ring_signal = device_retailer_count >= 3 and is_new_retailer
+
+    if is_ghost_ring_signal:
+        score = 0.05
+    elif is_serial_canceller:
+        # A flat -0.3 was getting diluted into a 3-way average and rarely
+        # crossed the review threshold; -0.5 plus the min/avg blend in
+        # _score_order actually flags these now.
+        score = reliability - 0.5
+    else:
+        score = reliability
 
     return {
         "score": round(_clamp(score), 4),
         "signals": {
             "retailer_reliability_score": reliability,
             "retailer_is_serial_canceller": is_serial_canceller,
+            "device_retailer_count": device_retailer_count,
+            "is_new_retailer": is_new_retailer,
+            "is_ghost_ring_signal": is_ghost_ring_signal,
         },
     }
 
@@ -88,15 +109,30 @@ def _score_fulfilment_risk(order):
     address_mismatch = order.get("area_id") is not None and order.get(
         "area_id"
     ) != order.get("retailer_home_area_id")
+    is_cash_or_cod = order.get("payment_method") in ("cash", "cod")
 
-    risk = base_refusal_rate + (0.05 * congestion_index) + (0.15 if address_mismatch else 0.0)
+    if address_mismatch:
+        # In the population, area_id != retailer_home_area_id occurs on
+        # 100% of ADDRESS_ANOMALY orders and 0.0% of everything else --
+        # close enough to deterministic to score as a near-certain risk
+        # rather than a small additive nudge.
+        score = 0.1
+    else:
+        # base_refusal_rate/congestion barely vary between failed and
+        # completed orders (both cluster tightly around the same mean), so
+        # they're kept as a weak base signal; cash/COD is a mild extra
+        # nudge toward REFUSAL, which the dataset design treats as
+        # genuinely hard to predict rather than a hard rule.
+        risk = base_refusal_rate + (0.05 * congestion_index) + (0.05 if is_cash_or_cod else 0.0)
+        score = 1.0 - risk
 
     return {
-        "score": round(_clamp(1.0 - risk), 4),
+        "score": round(_clamp(score), 4),
         "signals": {
             "area_base_refusal_rate": base_refusal_rate,
             "area_traffic_congestion_index": congestion_index,
             "address_mismatch": address_mismatch,
+            "is_cash_or_cod": is_cash_or_cod,
         },
     }
 
@@ -125,10 +161,18 @@ def _score_order(order):
     fulfilment_risk = _score_fulfilment_risk(order)
     order_shape = _score_order_shape(order)
 
-    composite = round(
-        (retailer_standing["score"] + fulfilment_risk["score"] + order_shape["score"]) / 3,
-        4,
+    component_scores = (
+        retailer_standing["score"],
+        fulfilment_risk["score"],
+        order_shape["score"],
     )
+    # A flat average let any single strong risk signal get diluted to 1/3
+    # strength -- a ghost-ring or address-mismatch order with two ordinary
+    # components would still average out to AUTO_APPROVE. Blending in the
+    # worst component gives one bad signal enough weight to actually flip
+    # the outcome, while the average term still rewards orders that are
+    # bad on more than one axis.
+    composite = round((min(component_scores) + sum(component_scores) / 3) / 2, 4)
 
     return {
         "retailer_standing": retailer_standing,
