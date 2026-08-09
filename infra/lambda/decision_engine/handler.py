@@ -8,6 +8,15 @@ from boto3.dynamodb.types import TypeDeserializer
 RULE_VERSION = os.environ.get("RULE_VERSION", "unknown")
 TABLE_NAME = os.environ["TABLE_NAME"]
 
+# "Long clean delivery history and low cancel rate" -- an established
+# retailer we shouldn't auto-decline on the strength of one order, even a
+# bad-looking one. total_orders_placed >= 10 is roughly the population's
+# top quartile (median is 5); completion_rate >= 0.9 is above the median
+# (0.96) but well clear of the bottom quartile (0.83) -- selects ~21% of
+# retailers as a real established/clean segment rather than most of them.
+GOOD_STANDING_MIN_ORDERS = 10
+GOOD_STANDING_MIN_COMPLETION_RATE = 0.9
+
 _table = boto3.resource("dynamodb").Table(TABLE_NAME)
 _deserializer = TypeDeserializer()
 
@@ -72,6 +81,8 @@ def _score_retailer_standing(order):
     is_serial_canceller = bool(order.get("retailer_is_serial_canceller", False))
     device_retailer_count = int(order.get("device_retailer_count", 1))
     is_new_retailer = bool(order.get("is_new_retailer", False))
+    total_orders_placed = int(order.get("retailer_total_orders_placed", 0))
+    completion_rate = float(order.get("retailer_completion_rate", 1.0))
 
     # Ghost-account ring: device_id shared across >=3 retailers is *not* by
     # itself unusual (retailers legitimately share devices) -- ~28% of all
@@ -81,13 +92,25 @@ def _score_retailer_standing(order):
     # this only fires on the combination, not the ring size alone.
     is_ghost_ring_signal = device_retailer_count >= 3 and is_new_retailer
 
+    is_good_standing = (
+        not is_serial_canceller
+        and total_orders_placed >= GOOD_STANDING_MIN_ORDERS
+        and completion_rate >= GOOD_STANDING_MIN_COMPLETION_RATE
+    )
+
     if is_ghost_ring_signal:
         score = 0.05
     elif is_serial_canceller:
-        # A flat -0.3 was getting diluted into a 3-way average and rarely
-        # crossed the review threshold; -0.5 plus the min/avg blend in
-        # _score_order actually flags these now.
-        score = reliability - 0.5
+        # is_serial_canceller is a retailer-level trait, not a per-order
+        # one -- it's true on every single order that retailer ever
+        # places, including the 40-70% of their history that completes
+        # just fine. A -0.5 flat penalty was inheriting the full weight
+        # of the retailer's track record onto each individual order and
+        # flagging almost all of them; -0.15 keeps it as a modest prior
+        # that only tips the outcome when it stacks with a real per-order
+        # risk factor elsewhere (fulfilment_risk, order_shape), rather
+        # than deciding the outcome on its own.
+        score = reliability - 0.15
     else:
         score = reliability
 
@@ -99,6 +122,9 @@ def _score_retailer_standing(order):
             "device_retailer_count": device_retailer_count,
             "is_new_retailer": is_new_retailer,
             "is_ghost_ring_signal": is_ghost_ring_signal,
+            "retailer_total_orders_placed": total_orders_placed,
+            "retailer_completion_rate": completion_rate,
+            "is_good_standing_retailer": is_good_standing,
         },
     }
 
@@ -182,20 +208,26 @@ def _score_order(order):
     }
 
 
-def _outcome_for(composite_score):
-    if composite_score >= 0.7:
+def _outcome_for(composite_score, is_good_standing=False):
+    if composite_score >= 0.6:
         return "AUTO_APPROVE"
-    if composite_score >= 0.4:
+    if composite_score >= 0.3:
+        return "MANUAL_REVIEW"
+    # An established, low-cancel-rate retailer is never auto-declined on
+    # the strength of a single order, however bad it scores -- worst case
+    # it goes to a human for review.
+    if is_good_standing:
         return "MANUAL_REVIEW"
     return "DECLINE"
 
 
 def _build_decision_item(order_id, scores, request_id):
+    is_good_standing = scores["retailer_standing"]["signals"]["is_good_standing_retailer"]
     return {
         "PK": f"ORDER#{order_id}",
         "SK": "DECISION",
         "order_id": order_id,
-        "outcome": _outcome_for(scores["composite_score"]),
+        "outcome": _outcome_for(scores["composite_score"], is_good_standing),
         "composite_score": scores["composite_score"],
         "scores": {
             "retailer_standing": scores["retailer_standing"],

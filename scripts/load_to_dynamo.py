@@ -5,10 +5,13 @@ gzipped dataset files, without ever decompressing to disk.
 Each order is enriched with the retailer/area risk signals the decision
 engine expects (retailer_reliability_score, retailer_is_serial_canceller,
 area_base_refusal_rate, area_traffic_congestion_index, device_retailer_count,
-is_new_retailer) by joining against retailers.jsonl.gz and
-delivery_areas.jsonl.gz in memory. device_retailer_count is the number of
-distinct retailer_ids sharing this order's device_id -- the ghost-account
-ring size -- computed once from retailers.jsonl before any orders are read.
+is_new_retailer, retailer_total_orders_placed, retailer_completion_rate) by
+joining against retailers.jsonl.gz and delivery_areas.jsonl.gz in memory.
+device_retailer_count is the number of distinct retailer_ids sharing this
+order's device_id -- the ghost-account ring size -- computed once from
+retailers.jsonl before any orders are read. retailer_total_orders_placed/
+retailer_completion_rate let the decision engine tell an established, clean
+retailer apart from a per-order risk flag.
 The hidden ground-truth fields (order_completed, failure_type) are
 deliberately left out of the DynamoDB item -- the decision engine should
 never see them, and scripts/measure_accuracy.py re-joins them from the
@@ -72,6 +75,8 @@ def _load_retailer_index():
             "reliability_score": retailer["reliability_score"],
             "is_serial_canceller": retailer["is_serial_canceller"],
             "device_retailer_count": len(device_retailer_ids[retailer["device_id"]]),
+            "total_orders_placed": retailer["total_orders_placed"],
+            "completion_rate": retailer["completion_rate"] if retailer["completion_rate"] is not None else 1.0,
         }
     return index
 
@@ -110,6 +115,8 @@ def _build_order_item(order, retailer_index, area_index):
         "area_traffic_congestion_index": area.get("traffic_congestion_index", 0.0),
         "device_retailer_count": retailer.get("device_retailer_count", 1),
         "is_new_retailer": order.get("is_new_retailer", False),
+        "retailer_total_orders_placed": retailer.get("total_orders_placed", 0),
+        "retailer_completion_rate": retailer.get("completion_rate", 1.0),
     }
     return _to_dynamo_number(item)
 
